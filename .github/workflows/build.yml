@@ -1,5 +1,4 @@
-
-name: Build Node.js 26.5.0
+name: Build Node.js
 
 on:
   workflow_dispatch:
@@ -9,11 +8,12 @@ permissions:
 
 jobs:
   build:
+    name: Build Linux AMD64
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    container:
+      image: debian:trixie
 
-    env:
-      NODE_VERSION: "26.5.0"
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
@@ -21,76 +21,142 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          set -eux
+
+          apt-get update
+
+          apt-get install -y --no-install-recommends \
             build-essential \
+            ca-certificates \
             python3 \
+            pkg-config \
             xz-utils \
-            curl
+            libssl-dev \
+            zlib1g-dev \
+            libzstd-dev \
+            libbrotli-dev \
+            libnghttp2-dev
 
-      - name: Download Node.js source
+          rm -rf /var/lib/apt/lists/*
+
+      - name: Configure Node.js
         run: |
-          set -euo pipefail
+          set -eux
 
-          BASE_URL="https://nodejs.org/dist/v${NODE_VERSION}"
-          ARCHIVE="node-v${NODE_VERSION}.tar.xz"
-
-          curl -fsSLo "$ARCHIVE" "$BASE_URL/$ARCHIVE"
-          curl -fsSLo SHASUMS256.txt "$BASE_URL/SHASUMS256.txt"
-
-          grep -F "  ${ARCHIVE}" SHASUMS256.txt | sha256sum --check -
-
-          tar -xf "$ARCHIVE"
+          ./configure \
+            --prefix=/usr/local \
+            --shared-openssl \
+            --shared-zlib \
+            --shared-brotli \
+            --shared-nghttp2 \
+            --shared-zstd \
+            --with-intl=small-icu
 
       - name: Compile Node.js
         run: |
-          set -euo pipefail
+          set -eux
 
-          cd "node-v${NODE_VERSION}"
-
-          ./configure
           make -j"$(nproc)"
 
-      - name: Strip and test
+      - name: Strip executable
         run: |
-          set -euo pipefail
+          set -eux
 
           mkdir -p dist
 
-          install -m 755 \
-            "node-v${NODE_VERSION}/out/Release/node" \
-            dist/node
+          install -m 755 out/Release/node dist/node
 
-          # Remove unnecessary symbols and debug information.
           strip --strip-unneeded dist/node
 
-          # Version test
-          test "$(./dist/node --version)" = "v${NODE_VERSION}"
+      - name: Test Node.js
+        run: |
+          set -eux
 
-          # Runtime test
-          ./dist/node -e '
-            console.log("Node.js:", process.version);
-            console.log("Architecture:", process.arch);
-          '
+          NODE="./dist/node"
+          NODE_VERSION="$(node -p "require('./package.json').version")"
 
-          # File size
-          echo "=== Binary size ==="
-          stat -c '%n: %s bytes' dist/node
-          du -h dist/node
+          test "$($NODE --version)" = "v${NODE_VERSION}"
 
-          # Check shared libraries
-          echo "=== Shared libraries ==="
+          "$NODE" - <<'JS'
+          const assert = require('node:assert/strict');
+          const zlib = require('node:zlib');
+          const tls = require('node:tls');
+          const http2 = require('node:http2');
+
+          const input = Buffer.from('ouatos Node.js');
+
+          // zlib
+          assert.deepEqual(
+            zlib.gunzipSync(zlib.gzipSync(input)),
+            input
+          );
+
+          // Brotli
+          assert.deepEqual(
+            zlib.brotliDecompressSync(
+              zlib.brotliCompressSync(input)
+            ),
+            input
+          );
+
+          // Zstandard
+          assert.deepEqual(
+            zlib.zstdDecompressSync(
+              zlib.zstdCompressSync(input)
+            ),
+            input
+          );
+
+          // OpenSSL
+          assert.ok(tls.getCiphers().length > 0);
+
+          // HTTP/2
+          assert.equal(typeof http2.createServer, 'function');
+
+          // small-icu
+          assert.ok(
+            new Intl.DateTimeFormat('en').format(new Date(0)).length > 0
+          );
+
+          console.log('All tests passed.');
+          console.log('Node:', process.version);
+          console.log('OpenSSL:', process.versions.openssl);
+          console.log('ICU:', process.versions.icu);
+          console.log('Architecture:', process.arch);
+          JS
+
+      - name: Check shared libraries
+        run: |
+          set -eux
+
           ldd dist/node | tee /tmp/node-ldd.txt
 
-          if grep -q 'not found' /tmp/node-ldd.txt; then
+          if grep -q "not found" /tmp/node-ldd.txt; then
             echo "Missing shared libraries!"
             exit 1
           fi
 
+          echo "=== External dependencies ==="
+
+          grep -E \
+            'lib(ssl|crypto|z|zstd|brotli|nghttp2)' \
+            /tmp/node-ldd.txt || true
+
+      - name: Show binary size
+        run: |
+          set -eux
+
+          echo "=== Node.js binary ==="
+
+          stat -c '%n: %s bytes' dist/node
+          du -h dist/node
+
+          file dist/node
+
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
-          name: node-v${{ env.NODE_VERSION }}-linux-x64
+          name: node-linux-x64
           path: dist/node
           if-no-files-found: error
           compression-level: 0
