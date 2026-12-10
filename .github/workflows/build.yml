@@ -72,13 +72,17 @@ jobs:
         run: |
           set -eux
           NODE="./dist/node"
-          NODE_VERSION="$(node -p "require('./package.json').version")"
-          test "$($NODE --version)" = "v${NODE_VERSION}"
+
+          NODE_VERSION="$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')"
+
+          test "$("$NODE" --version)" = "v${NODE_VERSION}"
+
           "$NODE" - <<'JS'
           const assert = require('node:assert/strict');
           const zlib = require('node:zlib');
           const tls = require('node:tls');
           const http2 = require('node:http2');
+
           const input = Buffer.from('ouatos Node.js');
 
           // zlib
