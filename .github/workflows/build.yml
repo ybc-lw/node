@@ -1,0 +1,97 @@
+
+name: Build Node.js 26.5.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    env:
+      NODE_VERSION: "26.5.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            python3 \
+            xz-utils \
+            curl
+
+      - name: Download Node.js source
+        run: |
+          set -euo pipefail
+
+          BASE_URL="https://nodejs.org/dist/v${NODE_VERSION}"
+          ARCHIVE="node-v${NODE_VERSION}.tar.xz"
+
+          curl -fsSLo "$ARCHIVE" "$BASE_URL/$ARCHIVE"
+          curl -fsSLo SHASUMS256.txt "$BASE_URL/SHASUMS256.txt"
+
+          grep -F "  ${ARCHIVE}" SHASUMS256.txt | sha256sum --check -
+
+          tar -xf "$ARCHIVE"
+
+      - name: Compile Node.js
+        run: |
+          set -euo pipefail
+
+          cd "node-v${NODE_VERSION}"
+
+          ./configure
+          make -j"$(nproc)"
+
+      - name: Strip and test
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist
+
+          install -m 755 \
+            "node-v${NODE_VERSION}/out/Release/node" \
+            dist/node
+
+          # Remove unnecessary symbols and debug information.
+          strip --strip-unneeded dist/node
+
+          # Version test
+          test "$(./dist/node --version)" = "v${NODE_VERSION}"
+
+          # Runtime test
+          ./dist/node -e '
+            console.log("Node.js:", process.version);
+            console.log("Architecture:", process.arch);
+          '
+
+          # File size
+          echo "=== Binary size ==="
+          stat -c '%n: %s bytes' dist/node
+          du -h dist/node
+
+          # Check shared libraries
+          echo "=== Shared libraries ==="
+          ldd dist/node | tee /tmp/node-ldd.txt
+
+          if grep -q 'not found' /tmp/node-ldd.txt; then
+            echo "Missing shared libraries!"
+            exit 1
+          fi
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-v${{ env.NODE_VERSION }}-linux-x64
+          path: dist/node
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
