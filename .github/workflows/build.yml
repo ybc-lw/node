@@ -1,3 +1,4 @@
+
 name: Build Node.js
 
 on:
@@ -10,21 +11,28 @@ jobs:
   build:
     name: Build Linux AMD64
     runs-on: ubuntu-24.04
-    container:
-      image: debian:trixie
-
     timeout-minutes: 240
 
+    env:
+      NODE_VERSION: v26.15.0
+      NODE_SRC: ${{ runner.temp }}/node-src
+
     steps:
+      # 1. Checkout
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Install build dependencies
       - name: Install build dependencies
         run: |
-          set -eux
-          apt-get update
-          apt-get install -y --no-install-recommends \
+          set -euxo pipefail
+
+          sudo apt-get update
+
+          sudo apt-get install -y --no-install-recommends \
             build-essential \
+            gcc-13 \
+            g++-13 \
             ca-certificates \
             git \
             python3 \
@@ -32,56 +40,112 @@ jobs:
             xz-utils \
             binutils \
             file \
+            libatomic1 \
             libssl-dev \
             zlib1g-dev \
             libzstd-dev \
             libbrotli-dev \
             libnghttp2-dev
-          rm -rf /var/lib/apt/lists/*
 
+          sudo rm -rf /var/lib/apt/lists/*
+
+          gcc-13 --version
+          g++-13 --version
+          python3 --version
+
+          test "$(dpkg --print-architecture)" = "amd64"
+
+      # 3. Install Rust for Temporal support
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify Rust toolchain
+        run: |
+          set -euxo pipefail
+
+          rustc --version
+          cargo --version
+
+      # 4. Download Node.js source
       - name: Download Node.js source
         run: |
-          set -eux
-          git clone --depth 1 \
-            --branch v26.15.0 \
-            https://github.com/nodejs/node.git \
-            node-src
+          set -euxo pipefail
 
+          rm -rf "$NODE_SRC"
+
+          git clone \
+            --depth 1 \
+            --single-branch \
+            --branch "$NODE_VERSION" \
+            https://github.com/nodejs/node.git \
+            "$NODE_SRC"
+
+          test -f "$NODE_SRC/package.json"
+          test -f "$NODE_SRC/configure"
+          test -f "$NODE_SRC/Makefile"
+
+          SOURCE_VERSION="$(git -C "$NODE_SRC" describe --tags --exact-match)"
+
+          test "$SOURCE_VERSION" = "$NODE_VERSION"
+
+          echo "Source version: $SOURCE_VERSION"
+          echo "Source directory: $NODE_SRC"
+
+      # 5. Configure Node.js
       - name: Configure Node.js
-        working-directory: node-src
         run: |
-          set -eux
-          ./configure \
+          set -euxo pipefail
+
+          cd "$NODE_SRC"
+
+          CC=gcc-13 CXX=g++-13 ./configure \
             --prefix=/usr/local \
             --shared-openssl \
             --shared-zlib \
             --shared-brotli \
             --shared-nghttp2 \
             --shared-zstd \
-            --with-intl=small-icu
+            --with-intl=small-icu \
+            --v8-enable-temporal-support
 
+      # 6. Compile Node.js
       - name: Compile Node.js
-        working-directory: node-src
         run: |
-          set -eux
-          make -j"$(nproc)"
+          set -euxo pipefail
 
+          make -C "$NODE_SRC" -j"$(nproc)"
+
+          test -x "$NODE_SRC/out/Release/node"
+
+      # 7. Strip executable
       - name: Strip executable
         run: |
-          set -eux
-          mkdir -p dist
-          install -m 755 node-src/out/Release/node dist/node
-          strip --strip-unneeded dist/node
+          set -euxo pipefail
 
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+
+          install -m 755 \
+            "$NODE_SRC/out/Release/node" \
+            "$GITHUB_WORKSPACE/dist/node"
+
+          strip --strip-unneeded \
+            "$GITHUB_WORKSPACE/dist/node"
+
+          test -x "$GITHUB_WORKSPACE/dist/node"
+
+      # 8. Test Node.js
       - name: Test Node.js
         run: |
-          set -eux
+          set -euxo pipefail
 
-          NODE="./dist/node"
+          NODE="$GITHUB_WORKSPACE/dist/node"
 
-          NODE_VERSION="$(python3 -c 'import json; print(json.load(open("node-src/package.json"))["version"])')"
+          ACTUAL_VERSION="$("$NODE" --version)"
 
-          test "$("$NODE" --version)" = "v${NODE_VERSION}"
+          echo "Expected: $NODE_VERSION"
+          echo "Actual:   $ACTUAL_VERSION"
+
+          test "$ACTUAL_VERSION" = "$NODE_VERSION"
 
           "$NODE" - <<'JS'
           const assert = require('node:assert/strict');
@@ -118,37 +182,69 @@ jobs:
           assert.ok(tls.getCiphers().length > 0);
 
           // HTTP/2
-          assert.equal(typeof http2.createServer, 'function');
+          assert.equal(
+            typeof http2.createServer,
+            'function'
+          );
 
           // CommonJS
-          assert.equal(path.basename('/usr/bin/node'), 'node');
+          assert.equal(
+            path.basename('/usr/bin/node'),
+            'node'
+          );
 
           // small-icu
           assert.ok(
-            new Intl.DateTimeFormat('en').format(new Date(0)).length > 0
+            new Intl.DateTimeFormat('en')
+              .format(new Date(0)).length > 0
           );
 
+          // Temporal
+          assert.equal(
+            typeof Temporal.PlainDate,
+            'function'
+          );
+
+          assert.equal(
+            Temporal.PlainDate.from('2026-12-12').toString(),
+            '2026-12-12'
+          );
+
+          console.log('');
           console.log('All tests passed.');
           console.log('Node:', process.version);
           console.log('OpenSSL:', process.versions.openssl);
           console.log('ICU:', process.versions.icu);
           console.log('Architecture:', process.arch);
+          console.log('Temporal: enabled');
           JS
 
+      # 9. Check ELF architecture
       - name: Check ELF architecture
         run: |
-          set -eux
+          set -euxo pipefail
 
-          readelf -h dist/node
+          NODE="$GITHUB_WORKSPACE/dist/node"
 
-          readelf -h dist/node | grep -q 'ELF64'
-          readelf -h dist/node | grep -q 'Advanced Micro Devices X86-64'
+          readelf -h "$NODE"
 
+          readelf -h "$NODE" | grep -q 'Class:.*ELF64'
+
+          readelf -h "$NODE" | \
+            grep -q 'Machine:.*Advanced Micro Devices X86-64'
+
+          test "$(uname -m)" = "x86_64"
+
+          echo "ELF architecture verified."
+
+      # 10. Check shared libraries
       - name: Check shared libraries
         run: |
-          set -eux
+          set -euxo pipefail
 
-          ldd dist/node | tee /tmp/node-ldd.txt
+          NODE="$GITHUB_WORKSPACE/dist/node"
+
+          ldd "$NODE" | tee /tmp/node-ldd.txt
 
           if grep -q "not found" /tmp/node-ldd.txt; then
             echo "Missing shared libraries!"
@@ -158,18 +254,31 @@ jobs:
           echo "=== External dependencies ==="
 
           grep -E \
-            'lib(ssl|crypto|z|zstd|brotli|nghttp2)' \
+            'lib(ssl|crypto|z|zstd|brotli|nghttp2|atomic)' \
             /tmp/node-ldd.txt || true
 
+          echo "All shared libraries resolved."
+
+      # 11. Show binary information
       - name: Show binary size
         run: |
-          set -eux
+          set -euxo pipefail
+
+          NODE="$GITHUB_WORKSPACE/dist/node"
 
           echo "=== Node.js binary ==="
-          stat -c '%n: %s bytes' dist/node
-          du -h dist/node
-          file dist/node
 
+          stat -c '%n: %s bytes' "$NODE"
+
+          du -h "$NODE"
+
+          file "$NODE"
+
+          echo "=== Node.js version ==="
+
+          "$NODE" --version
+
+      # 12. Upload executable
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
