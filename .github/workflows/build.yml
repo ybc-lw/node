@@ -15,14 +15,12 @@ jobs:
 
     env:
       NODE_VERSION: v26.15.0
-      NODE_SRC: ${{ runner.temp }}/node-src
+      NODE_SRC: node-src
 
     steps:
-      # 1. Checkout
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Install build dependencies
       - name: Install build dependencies
         run: |
           set -euxo pipefail
@@ -55,18 +53,15 @@ jobs:
 
           test "$(dpkg --print-architecture)" = "amd64"
 
-      # 3. Install Rust for Temporal support
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Verify Rust toolchain
         run: |
           set -euxo pipefail
-
           rustc --version
           cargo --version
 
-      # 4. Download Node.js source
       - name: Download Node.js source
         run: |
           set -euxo pipefail
@@ -89,9 +84,7 @@ jobs:
           test "$SOURCE_VERSION" = "$NODE_VERSION"
 
           echo "Source version: $SOURCE_VERSION"
-          echo "Source directory: $NODE_SRC"
 
-      # 5. Configure Node.js
       - name: Configure Node.js
         run: |
           set -euxo pipefail
@@ -108,7 +101,6 @@ jobs:
             --with-intl=small-icu \
             --v8-enable-temporal-support
 
-      # 6. Compile Node.js
       - name: Compile Node.js
         run: |
           set -euxo pipefail
@@ -117,33 +109,30 @@ jobs:
 
           test -x "$NODE_SRC/out/Release/node"
 
-      # 7. Strip executable
       - name: Strip executable
         run: |
           set -euxo pipefail
 
-          mkdir -p "$GITHUB_WORKSPACE/dist"
+          mkdir -p dist
 
           install -m 755 \
             "$NODE_SRC/out/Release/node" \
-            "$GITHUB_WORKSPACE/dist/node"
+            dist/node
 
-          strip --strip-unneeded \
-            "$GITHUB_WORKSPACE/dist/node"
+          strip --strip-unneeded dist/node
 
-          test -x "$GITHUB_WORKSPACE/dist/node"
+          test -x dist/node
 
-      # 8. Test Node.js
       - name: Test Node.js
         run: |
           set -euxo pipefail
 
-          NODE="$GITHUB_WORKSPACE/dist/node"
+          NODE="./dist/node"
 
           ACTUAL_VERSION="$("$NODE" --version)"
 
           echo "Expected: $NODE_VERSION"
-          echo "Actual:   $ACTUAL_VERSION"
+          echo "Actual: $ACTUAL_VERSION"
 
           test "$ACTUAL_VERSION" = "$NODE_VERSION"
 
@@ -182,16 +171,10 @@ jobs:
           assert.ok(tls.getCiphers().length > 0);
 
           // HTTP/2
-          assert.equal(
-            typeof http2.createServer,
-            'function'
-          );
+          assert.equal(typeof http2.createServer, 'function');
 
           // CommonJS
-          assert.equal(
-            path.basename('/usr/bin/node'),
-            'node'
-          );
+          assert.equal(path.basename('/usr/bin/node'), 'node');
 
           // small-icu
           assert.ok(
@@ -200,17 +183,13 @@ jobs:
           );
 
           // Temporal
-          assert.equal(
-            typeof Temporal.PlainDate,
-            'function'
-          );
+          assert.equal(typeof Temporal.PlainDate, 'function');
 
           assert.equal(
             Temporal.PlainDate.from('2026-12-12').toString(),
             '2026-12-12'
           );
 
-          console.log('');
           console.log('All tests passed.');
           console.log('Node:', process.version);
           console.log('OpenSSL:', process.versions.openssl);
@@ -219,32 +198,26 @@ jobs:
           console.log('Temporal: enabled');
           JS
 
-      # 9. Check ELF architecture
       - name: Check ELF architecture
         run: |
           set -euxo pipefail
 
-          NODE="$GITHUB_WORKSPACE/dist/node"
+          readelf -h dist/node
 
-          readelf -h "$NODE"
+          readelf -h dist/node | grep -q 'Class:.*ELF64'
 
-          readelf -h "$NODE" | grep -q 'Class:.*ELF64'
-
-          readelf -h "$NODE" | \
+          readelf -h dist/node | \
             grep -q 'Machine:.*Advanced Micro Devices X86-64'
 
           test "$(uname -m)" = "x86_64"
 
           echo "ELF architecture verified."
 
-      # 10. Check shared libraries
       - name: Check shared libraries
         run: |
           set -euxo pipefail
 
-          NODE="$GITHUB_WORKSPACE/dist/node"
-
-          ldd "$NODE" | tee /tmp/node-ldd.txt
+          ldd dist/node | tee /tmp/node-ldd.txt
 
           if grep -q "not found" /tmp/node-ldd.txt; then
             echo "Missing shared libraries!"
@@ -259,26 +232,22 @@ jobs:
 
           echo "All shared libraries resolved."
 
-      # 11. Show binary information
       - name: Show binary size
         run: |
           set -euxo pipefail
 
-          NODE="$GITHUB_WORKSPACE/dist/node"
-
           echo "=== Node.js binary ==="
 
-          stat -c '%n: %s bytes' "$NODE"
+          stat -c '%n: %s bytes' dist/node
 
-          du -h "$NODE"
+          du -h dist/node
 
-          file "$NODE"
+          file dist/node
 
           echo "=== Node.js version ==="
 
-          "$NODE" --version
+          ./dist/node --version
 
-      # 12. Upload executable
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
